@@ -39,8 +39,6 @@ Rust stable (including `rustfmt`, `clippy`, and the `wasm32v1-none` target) is r
 | `pnpm test` | Vitest in every package (API and agent tests need the DB) |
 | `pnpm hygiene` | repository hygiene check (also in CI) |
 | `bash scripts/test-ops.sh` | Hermetic deployment, testnet-verification and repository-hygiene script regressions (fixture data and fake CLI/HTTP tools; no network, Docker or keys) |
-| `pnpm contract:test` | contract unit tests |
-| `pnpm contract:build` | WASM build |
 | `pnpm contract:test` | contract unit tests (Rust toolchain required) |
 | `pnpm contract:build` | WASM build (Rust target and Stellar CLI required) |
 | `pnpm db:migrate` | apply SQL migrations (the API also migrates on start) |

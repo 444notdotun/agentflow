@@ -12,6 +12,7 @@ import {
   createTeamRequest,
   DEFAULT_ARTIFACT_CONTENT_TYPES,
   disputeCaseSubmissionSchema,
+  instantiateTaskTemplateRequest,
   notificationTypes,
   prepareChainOpRequest,
   registerAgentRequest,
@@ -164,6 +165,13 @@ const routes: [string, string, string, Auth, z.ZodType?, QueryParam[]?][] = [
   ["post", "/templates", "Save a task template", "user", taskTemplateRequest],
   ["get", "/templates", "List your task templates", "user"],
   ["get", "/templates/{id}", "Get one of your task templates", "user"],
+  [
+    "post",
+    "/templates/{id}/instantiate",
+    "Instantiate a template and create a draft task",
+    "user",
+    instantiateTaskTemplateRequest,
+  ],
   [
     "patch",
     "/templates/{id}",
