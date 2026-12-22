@@ -97,6 +97,8 @@ pub enum Error {
     TreasuryNotSet = 16,
     UnsupportedSchemaVersion = 17,
     InvalidTaskRecord = 18,
+    NoPendingAdmin = 19,
+    InvalidAdmin = 20,
 }
 
 #[contracttype]
@@ -169,6 +171,7 @@ pub struct MigrationReport {
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    PendingAdmin,
     Config,
     Token(Address),
     Task(BytesN<32>),
@@ -315,6 +318,24 @@ pub struct TasksMigrated {
     pub to_version: u32,
 }
 
+#[contractevent]
+pub struct AdminProposed {
+    pub admin: Address,
+    pub proposed: Address,
+}
+
+#[contractevent]
+pub struct AdminCancelled {
+    pub admin: Address,
+    pub proposed: Address,
+}
+
+#[contractevent]
+pub struct AdminAccepted {
+    pub previous: Address,
+    pub admin: Address,
+}
+
 #[contract]
 pub struct TaskEscrow;
 
@@ -346,6 +367,44 @@ impl TaskEscrow {
     }
 
     // ----- Admin (future tasks only) ---------------------------------------
+
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// A new proposal supersedes the previous candidate.
+    pub fn propose_admin(env: Env, proposed: Address) -> Result<(), Error> {
+        let admin = config(&env).admin;
+        admin.require_auth();
+        if proposed == admin || proposed == env.current_contract_address() {
+            return Err(Error::InvalidAdmin);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &proposed);
+        AdminProposed { admin, proposed }.publish(&env);
+        Ok(())
+    }
+
+    pub fn cancel_admin_transfer(env: Env) -> Result<(), Error> {
+        let admin = config(&env).admin;
+        admin.require_auth();
+        let proposed = Self::pending_admin(env.clone()).ok_or(Error::NoPendingAdmin)?;
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminCancelled { admin, proposed }.publish(&env);
+        Ok(())
+    }
+
+    pub fn accept_admin(env: Env) -> Result<(), Error> {
+        let admin = Self::pending_admin(env.clone()).ok_or(Error::NoPendingAdmin)?;
+        admin.require_auth();
+        let mut cfg = config(&env);
+        let previous = core::mem::replace(&mut cfg.admin, admin.clone());
+        env.storage().instance().set(&DataKey::Config, &cfg);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        AdminAccepted { previous, admin }.publish(&env);
+        Ok(())
+    }
 
     pub fn set_arbiter(env: Env, arbiter: Address) {
         let mut config = config(&env);

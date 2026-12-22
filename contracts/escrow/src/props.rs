@@ -1786,3 +1786,23 @@ proptest! {
         prop_assert_eq!(bps_of(amount, 0), 0);
     }
 }
+
+proptest! {
+    #[test]
+    fn only_current_admin_can_configure(accepted in any::<bool>(),role in 0usize..3,window in MIN_REVIEW_WINDOW_SECS..=MAX_REVIEW_WINDOW_SECS){
+        use soroban_sdk::{IntoVal,testutils::{MockAuth,MockAuthInvoke}};
+        let w=World::new(MIN_REVIEW_WINDOW_SECS,100);
+        let c=&w.escrow;
+        let original=c.get_config().admin;
+        let next=w.addr(Who::PayeeA);
+        c.propose_admin(next);
+        if accepted { c.accept_admin(); }
+        let signer=[&original,next,w.addr(Who::Outsider)][role];
+        let allowed=signer==if accepted {next} else {&original};
+        w.env.mock_auths(&[MockAuth{address:signer,invoke:&MockAuthInvoke{
+            contract:&c.address,fn_name:"set_review_window",args:(window,).into_val(&w.env),sub_invokes:&[]
+        }}]);
+        prop_assert_eq!(c.try_set_review_window(&window).is_ok(),allowed);
+        prop_assert_eq!(c.get_config().review_window,if allowed {window} else {MIN_REVIEW_WINDOW_SECS});
+    }
+}

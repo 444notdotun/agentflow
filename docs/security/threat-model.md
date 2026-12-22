@@ -37,3 +37,7 @@ Scope: the escrow contract, API and worker, web app, reference agent and reposit
 - Wallet users must still read what they sign; Freighter shows the contract call.
 - SEP-10 accepts only an account's master key (no multisig accounts).
 - The SEP-10 signing key, if stolen, would allow forging sessions (not moving funds). Keep it in the keyring or a secrets manager and rotate on suspicion.
+
+## Admin key rotation
+
+Only the current admin can nominate, replace or cancel a successor. Verify the pending address before acceptance. The candidate must sign acceptance to take control, which clears the proposal and revokes the old admin. Funded terms remain fixed. A compromised admin can still nominate a key the attacker controls. A lost admin key leaves configuration locked unless a previously nominated successor can accept. Use a protected multisig and rotate before retiring keys.
