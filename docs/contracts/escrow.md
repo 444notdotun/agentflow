@@ -104,3 +104,38 @@ bash ../scripts/deploy-testnet.sh # deploys with the native XLM SAC allowlisted
 - **P2–P6**: Differential model equivalence across random sequences, config isolation for funded tasks, exact time-limit boundaries, seeded deterministic runs, and storage migration equivalence.
 - **P7 (`p7_fee_and_payout_conservation_under_arbitrary_bps`)**: Across arbitrary positive rewards, protocol `fee_bps`, dispute `split_bps`, and terminal resolution paths (`approve`, `resolve`, `settle_dispute_after_timeout`), `held() == 0` and total token balances (`client + payee + treasury`) are strictly conserved.
 - **P8 (`p8_unauthorized_and_duplicate_ops_never_mutate_state`)**: Duplicate funding and unauthorized `refund`/`approve` calls fail cleanly without mutating balances, `held()`, or task state.
+
+## Staged payments
+
+Call `fund_milestones(task_id, client, token, amount, terms)` with one to ten
+(amount, Unix deadline) pairs. Each amount must be positive and their sum must
+equal the deposit. Every deadline must be in the future and at most 90 days
+away. The client signs the deposit and token transfer. The allowlist, task ID
+namespace, fee, treasury, review window, arbiter and timeout follow `fund`.
+
+The client calls `assign` once before the earliest deadline. One payee handles
+all stages in any order. The schedule is fixed. Single-payment submission,
+abandonment and deadline extension are unavailable for staged tasks.
+
+| Call | Signer and effect |
+| --- | --- |
+| `submit_milestone(id, index, evidence)` | The payee submits a hash up to and including that stage's deadline. |
+| `reject_milestone(id, index)` | The client clears evidence before the review window closes. The payee can resubmit by the original deadline. |
+| `approve_milestone(id, index)` | The client releases a pending submission. |
+| `claim_milestone(id, index)` | The payee releases a pending submission at or after the review boundary. |
+
+`get_schedule(id)` returns zero-based stages with evidence, state, rejection
+history and timestamps. Its `paid_total` counts gross releases, including fees.
+Each release deducts the snapshotted fee and records state before transferring
+tokens. The parent stays assigned until the last stage pays. Each affected
+stage emits `milestone_changed` with task ID, index and updated stage.
+Invalid terms, indices and transitions return `InvalidSchedule`,
+`InvalidMilestoneIndex` and `InvalidMilestoneState` respectively.
+
+Either party may call `dispute` to freeze every unpaid stage. The original
+arbiter calls `resolve` to split only the remaining balance in basis points.
+The usual permissionless timeout settlement applies. The client may call
+`refund` before assignment or after every unpaid deadline passes, provided
+no submission is pending and each latest rejection has had a full review
+window. Released stages never change. The terminal payout record covers the
+remaining balance, separately from the stage releases.
