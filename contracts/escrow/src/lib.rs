@@ -7,6 +7,8 @@
 //! ```text
 //!            fund (client)
 //!   (none) ───────────────▶ Funded ──refund (client)──────────────▶ Refunded
+//!                             │ ▲ top_up (client, before deadline):
+//!                             └─┘ raises the reward, stays Funded
 //!                             │  ▲
 //!              assign (client)│  │abandon (payee)
 //!                             ▼  │
@@ -34,6 +36,12 @@
 //! it is funded, so the admin cannot change the rules for money already in
 //! escrow. The admin can only change those settings and the token allowlist
 //! for future tasks; it can never move escrowed funds directly.
+//!
+//! Pause: the admin can pause the contract during an incident. While
+//! paused, `fund`, `top_up`, `assign` and `submit` fail with `Paused`, so no
+//! new work starts; every path that pays out or freezes money (refund, approve,
+//! claim, reject, abandon, dispute, resolve, the timeout settlement) keeps
+//! working, so a pause never traps funds.
 //!
 //! Safety: each task id can be funded once (no replay), every payout moves
 //! the task to a terminal state and records payout amounts before any token
@@ -99,6 +107,8 @@ pub enum Error {
     InvalidTaskRecord = 18,
     NoPendingAdmin = 19,
     InvalidAdmin = 20,
+    // 21 to 23 are used by milestones (#111).
+    Paused = 24,
 }
 
 #[contracttype]
@@ -114,12 +124,26 @@ pub enum TaskState {
     Resolved = 6,
 }
 
+/// Configuration as `get_config` reports it.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub admin: Address,
     pub arbiter: Address,
     pub review_window: u64,
+    /// True while the admin has paused new work (see `pause`).
+    pub paused: bool,
+}
+
+/// Configuration as stored under `DataKey::Config`. Kept to the fields it
+/// had at first deployment, so stored configuration keeps loading; newer
+/// settings such as the pause flag live under their own keys.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StoredConfig {
+    admin: Address,
+    arbiter: Address,
+    review_window: u64,
 }
 
 #[contracttype]
@@ -207,12 +231,28 @@ enum DataKey {
     /// Per-task record schema version (persistent storage). Absent means
     /// `LEGACY_SCHEMA_VERSION` (1).
     TaskVersion(BytesN<32>),
+    /// Set while the admin has paused new work (instance storage). Absent
+    /// means not paused, which is also how configuration stored before the
+    /// pause existed loads.
+    Paused,
 }
 
 // ---------------------------------------------------------------------------
 // Events. The task id is always the first topic after the event name, so an
 // indexer can filter one task's history.
 // ---------------------------------------------------------------------------
+
+/// The admin paused new work. Admin events carry no task id.
+#[contractevent]
+pub struct ContractPaused {
+    pub admin: Address,
+}
+
+/// The admin resumed new work.
+#[contractevent]
+pub struct ContractUnpaused {
+    pub admin: Address,
+}
 
 #[contractevent]
 pub struct Funded {
@@ -222,6 +262,16 @@ pub struct Funded {
     pub token: Address,
     pub amount: i128,
     pub deadline: u64,
+}
+
+#[contractevent]
+pub struct RewardIncreased {
+    #[topic]
+    pub task_id: BytesN<32>,
+    /// How much this top-up added.
+    pub amount: i128,
+    /// The task's reward after the top-up.
+    pub total: i128,
 }
 
 #[contractevent]
@@ -353,7 +403,7 @@ impl TaskEscrow {
         check_review_window(review_window)?;
         env.storage().instance().set(
             &DataKey::Config,
-            &Config {
+            &StoredConfig {
                 admin,
                 arbiter,
                 review_window,
@@ -432,6 +482,25 @@ impl TaskEscrow {
             .instance()
             .set(&DataKey::DisputeTimeout, &dispute_timeout);
         Ok(())
+    }
+
+    /// Stops new work: while paused, `fund`, `top_up`, `assign` and `submit` fail
+    /// with `Paused`. Everything that pays out or freezes escrowed money
+    /// keeps working, so no funds are locked by a pause. Pausing an already
+    /// paused contract is allowed and changes nothing but the event.
+    pub fn pause(env: Env) {
+        let admin = config(&env).admin;
+        admin.require_auth();
+        env.storage().instance().set(&DataKey::Paused, &true);
+        ContractPaused { admin }.publish(&env);
+    }
+
+    /// Resumes new work after `pause`.
+    pub fn unpause(env: Env) {
+        let admin = config(&env).admin;
+        admin.require_auth();
+        env.storage().instance().remove(&DataKey::Paused);
+        ContractUnpaused { admin }.publish(&env);
     }
 
     /// Sets the treasury address that receives protocol fees for tasks funded
@@ -534,6 +603,7 @@ impl TaskEscrow {
         deadline: u64,
     ) -> Result<(), Error> {
         client.require_auth();
+        not_paused(&env)?;
         storage::check_schema_version(&env)?;
         if amount <= 0 {
             return Err(Error::InvalidAmount);
@@ -595,10 +665,45 @@ impl TaskEscrow {
         Ok(())
     }
 
+    /// Client adds `amount` of the task's own token to the reward of a task
+    /// that nobody has been assigned yet, before its deadline. Every later
+    /// payout (refund, approve, claim, resolve, timeout settlement) pays the
+    /// new total, because they all pay `task.amount`.
+    pub fn top_up(env: Env, task_id: BytesN<32>, amount: i128) -> Result<(), Error> {
+        let mut task = load(&env, &task_id)?;
+        task.client.require_auth();
+        not_paused(&env)?;
+        expect_state(&task, TaskState::Funded)?;
+        if env.ledger().timestamp() >= task.deadline {
+            return Err(Error::DeadlinePassed);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        task.amount = task
+            .amount
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)?;
+        save(&env, &task_id, &task);
+        token::Client::new(&env, &task.token).transfer(
+            &task.client,
+            env.current_contract_address(),
+            &amount,
+        );
+        RewardIncreased {
+            task_id,
+            amount,
+            total: task.amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     /// Client names the account that will be paid for this task.
     pub fn assign(env: Env, task_id: BytesN<32>, payee: Address) -> Result<(), Error> {
         let mut task = load(&env, &task_id)?;
         task.client.require_auth();
+        not_paused(&env)?;
         expect_state(&task, TaskState::Funded)?;
         if env.ledger().timestamp() >= task.deadline {
             return Err(Error::DeadlinePassed);
@@ -619,6 +724,7 @@ impl TaskEscrow {
         let mut task = load(&env, &task_id)?;
         let payee = payee(&task)?;
         payee.require_auth();
+        not_paused(&env)?;
         expect_state(&task, TaskState::Assigned)?;
         let now = env.ledger().timestamp();
         if now > task.deadline {
@@ -848,7 +954,13 @@ impl TaskEscrow {
     }
 
     pub fn get_config(env: Env) -> Config {
-        config(&env)
+        let stored = config(&env);
+        Config {
+            admin: stored.admin,
+            arbiter: stored.arbiter,
+            review_window: stored.review_window,
+            paused: is_paused(&env),
+        }
     }
 
     pub fn is_token_allowed(env: Env, token: Address) -> bool {
@@ -923,12 +1035,23 @@ impl TaskEscrow {
     }
 }
 
-fn config(env: &Env) -> Config {
+fn config(env: &Env) -> StoredConfig {
     env.storage()
         .instance()
         .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     // Set by the constructor, so it is always present.
     env.storage().instance().get(&DataKey::Config).unwrap()
+}
+
+fn is_paused(env: &Env) -> bool {
+    env.storage().instance().has(&DataKey::Paused)
+}
+
+fn not_paused(env: &Env) -> Result<(), Error> {
+    if is_paused(env) {
+        return Err(Error::Paused);
+    }
+    Ok(())
 }
 
 fn check_review_window(review_window: u64) -> Result<(), Error> {

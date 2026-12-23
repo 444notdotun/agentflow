@@ -80,6 +80,27 @@ fn evidence(env: &Env) -> BytesN<32> {
 }
 
 impl Setup {
+    fn assert_event(&self, name: &str, id: &BytesN<32>, data: Map<Symbol, Val>) {
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, name).into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
     fn fund(&self, n: u8) -> BytesN<32> {
         let id = tid(&self.env, n);
         self.escrow
@@ -296,6 +317,183 @@ impl Setup {
     }
 }
 
+#[test]
+fn escrow_events_match_topics_and_payload_schema() {
+    let s = setup();
+
+    let funded = s.fund(1);
+    s.assert_event(
+        "funded",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "client"),
+                    s.client.clone().into_val(&s.env),
+                ),
+                (
+                    Symbol::new(&s.env, "token"),
+                    s.token.address.clone().into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "amount"), AMOUNT.into_val(&s.env)),
+                (Symbol::new(&s.env, "deadline"), DEADLINE.into_val(&s.env)),
+            ],
+        ),
+    );
+
+    s.escrow.extend_deadline(&funded, &(DEADLINE + 60));
+    s.assert_event(
+        "deadline_extended",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "new_deadline"),
+                (DEADLINE + 60).into_val(&s.env),
+            )],
+        ),
+    );
+
+    s.escrow.assign(&funded, &s.agent);
+    s.assert_event(
+        "assigned",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "payee"),
+                s.agent.clone().into_val(&s.env),
+            )],
+        ),
+    );
+    let first_evidence = evidence(&s.env);
+    s.escrow.submit(&funded, &first_evidence);
+    s.assert_event(
+        "submitted",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "evidence"),
+                    first_evidence.into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "submitted_at"), START.into_val(&s.env)),
+            ],
+        ),
+    );
+    s.escrow.reject(&funded);
+    s.assert_event(
+        "rejected",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [(Symbol::new(&s.env, "rejections"), 1u32.into_val(&s.env))],
+        ),
+    );
+    let second_evidence = BytesN::from_array(&s.env, &[0xab; 32]);
+    s.escrow.submit(&funded, &second_evidence);
+    s.assert_event(
+        "submitted",
+        &funded,
+        Map::from_array(
+            &s.env,
+            [
+                (
+                    Symbol::new(&s.env, "evidence"),
+                    second_evidence.into_val(&s.env),
+                ),
+                (Symbol::new(&s.env, "submitted_at"), START.into_val(&s.env)),
+            ],
+        ),
+    );
+    s.escrow.approve(&funded);
+    s.assert_released_event(&funded, &s.agent, AMOUNT, 0, None, false);
+
+    let refunded = s.fund(2);
+    s.escrow.refund(&refunded);
+    s.assert_refunded_event(&refunded, &s.client, AMOUNT, 0, None);
+
+    let abandoned = s.assigned(3);
+    s.escrow.abandon(&abandoned);
+    s.assert_event(
+        "abandoned",
+        &abandoned,
+        Map::from_array(
+            &s.env,
+            [(
+                Symbol::new(&s.env, "payee"),
+                s.agent.clone().into_val(&s.env),
+            )],
+        ),
+    );
+
+    let disputed = s.assigned(4);
+    s.escrow.dispute(&disputed, &s.agent);
+    s.assert_event(
+        "disputed",
+        &disputed,
+        Map::from_array(
+            &s.env,
+            [(Symbol::new(&s.env, "by"), s.agent.clone().into_val(&s.env))],
+        ),
+    );
+    s.escrow.resolve(&disputed, &3_333);
+    s.assert_resolved_event(&disputed, (1_666_500, 3_333_500, 0), None, 3_333, false);
+
+    let claimed = s.submitted(5);
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&claimed);
+    s.assert_released_event(&claimed, &s.agent, AMOUNT, 0, None, true);
+
+    let snapshot = include_str!("../event-schema.json");
+    for event in [
+        "funded",
+        "reward_increased",
+        "assigned",
+        "submitted",
+        "deadline_extended",
+        "rejected",
+        "abandoned",
+        "released",
+        "refunded",
+        "disputed",
+        "resolved",
+        "task_migrated",
+        "tasks_migrated",
+        "contract_paused",
+        "contract_unpaused",
+        "admin_proposed",
+        "admin_cancelled",
+        "admin_accepted",
+    ] {
+        assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
+    }
+    for field in [
+        "\"topics\": [\"event_name\", \"task_id\"]",
+        "\"client\": \"Address\"",
+        "\"token\": \"Address\"",
+        "\"amount\": \"i128\"",
+        "\"deadline\": \"u64\"",
+        "\"payee\": \"Address\"",
+        "\"evidence\": \"BytesN<32>\"",
+        "\"submitted_at\": \"u64\"",
+        "\"rejections\": \"u32\"",
+        "\"by_timeout\": \"bool\"",
+        "\"by\": \"Address\"",
+        "\"payee_amount\": \"i128\"",
+        "\"client_amount\": \"i128\"",
+        "\"payee_bps\": \"u32\"",
+        "\"fee_amount\": \"i128\"",
+        "\"treasury\": \"Option<Address>\"",
+        "\"new_deadline\": \"u64\"",
+        "\"to_version\": \"u32\"",
+    ] {
+        assert!(snapshot.contains(field), "schema snapshot missing {field}");
+    }
+}
+
 // ----- Funding ---------------------------------------------------------------
 
 #[test]
@@ -421,6 +619,229 @@ fn unknown_task_is_reported() {
         s.escrow.try_approve(&tid(&s.env, 9)),
         Err(Ok(Error::TaskNotFound))
     );
+}
+
+// ----- Top-up ----------------------------------------------------------------
+
+const TOP_UP: i128 = 1_234_567;
+
+impl Setup {
+    /// Asserts the last invocation published exactly one escrow event: the
+    /// `reward_increased` event for `id` with these fields.
+    fn assert_reward_increased_event(&self, id: &BytesN<32>, amount: i128, total: i128) {
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [
+                (Symbol::new(&self.env, "amount"), amount.into_val(&self.env)),
+                (Symbol::new(&self.env, "total"), total.into_val(&self.env)),
+            ],
+        );
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![
+                        &self.env,
+                        Symbol::new(&self.env, "reward_increased").into_val(&self.env),
+                        id.clone().into_val(&self.env),
+                    ],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+
+    /// A funded task whose reward was raised by `TOP_UP`.
+    fn topped_up(&self, n: u8) -> BytesN<32> {
+        let id = self.fund(n);
+        self.escrow.top_up(&id, &TOP_UP);
+        id
+    }
+}
+
+#[test]
+fn top_up_moves_tokens_raises_the_reward_and_requires_client_signature() {
+    let s = setup();
+    let id = s.fund(1);
+    let client_before = s.balance(&s.client);
+
+    s.escrow.top_up(&id, &TOP_UP);
+    s.assert_signed_by(&s.client, "top_up");
+    s.assert_reward_increased_event(&id, TOP_UP, AMOUNT + TOP_UP);
+
+    let task = s.escrow.get_task(&id);
+    assert_eq!(task.amount, AMOUNT + TOP_UP);
+    assert_eq!(task.state, TaskState::Funded);
+    assert_eq!(s.balance(&s.client), client_before - TOP_UP);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT + TOP_UP);
+
+    // Top-ups add up.
+    s.escrow.top_up(&id, &1);
+    s.assert_reward_increased_event(&id, 1, AMOUNT + TOP_UP + 1);
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + TOP_UP + 1);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT + TOP_UP + 1);
+}
+
+#[test]
+fn top_up_fails_when_someone_else_signs() {
+    let s = setup();
+    let id = s.fund(1);
+    for signer in [&s.agent, &s.stranger, &s.admin, &s.arbiter] {
+        s.only_signer(signer, "top_up", (id.clone(), TOP_UP).into_val(&s.env));
+        assert!(s.escrow.try_top_up(&id, &TOP_UP).is_err());
+    }
+    s.env.mock_all_auths();
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn top_up_rejects_non_positive_amounts_and_overflow() {
+    let s = setup();
+    let id = s.fund(1);
+    for amount in [0i128, -1, i128::MIN] {
+        assert_eq!(
+            s.escrow.try_top_up(&id, &amount),
+            Err(Ok(Error::InvalidAmount)),
+            "amount {amount}"
+        );
+    }
+    // The new total would overflow: rejected before any transfer.
+    assert_eq!(
+        s.escrow.try_top_up(&id, &i128::MAX),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+}
+
+#[test]
+fn top_up_only_before_the_deadline() {
+    let s = setup();
+    let id = s.fund(1);
+    s.set_time(DEADLINE - 1);
+    s.escrow.top_up(&id, &TOP_UP);
+    s.set_time(DEADLINE);
+    assert_eq!(
+        s.escrow.try_top_up(&id, &TOP_UP),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    s.set_time(DEADLINE + DAY);
+    assert_eq!(
+        s.escrow.try_top_up(&id, &TOP_UP),
+        Err(Ok(Error::DeadlinePassed))
+    );
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + TOP_UP);
+}
+
+#[test]
+fn top_up_only_while_funded() {
+    let s = setup();
+    let assigned = s.assigned(1);
+    let submitted = s.submitted(2);
+    let disputed = s.disputed(3);
+    let released = s.submitted(4);
+    s.escrow.approve(&released);
+    let refunded = s.fund(5);
+    s.escrow.refund(&refunded);
+    let resolved = s.disputed(6);
+    s.escrow.resolve(&resolved, &5_000);
+    let held = s.balance(&s.escrow.address);
+
+    for id in [assigned, submitted, disputed, released, refunded, resolved] {
+        assert_eq!(
+            s.escrow.try_top_up(&id, &TOP_UP),
+            Err(Ok(Error::InvalidState))
+        );
+    }
+    assert_eq!(s.balance(&s.escrow.address), held);
+    assert_eq!(
+        s.escrow.try_top_up(&tid(&s.env, 9), &TOP_UP),
+        Err(Ok(Error::TaskNotFound))
+    );
+}
+
+#[test]
+fn top_up_survives_an_abandon_and_reassignment() {
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.abandon(&id);
+    // Back to Funded, so it may be topped up again.
+    s.escrow.top_up(&id, &TOP_UP);
+    assert_eq!(s.escrow.get_task(&id).amount, AMOUNT + 2 * TOP_UP);
+}
+
+#[test]
+fn every_payout_pays_the_topped_up_total() {
+    let total = AMOUNT + TOP_UP;
+
+    // Refund.
+    let s = setup();
+    let id = s.topped_up(1);
+    let before = s.balance(&s.client);
+    s.escrow.refund(&id);
+    assert_eq!(s.balance(&s.client), before + total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Approve.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.escrow.approve(&id);
+    assert_eq!(s.balance(&s.agent), total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Claim after the review window.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&id);
+    assert_eq!(s.balance(&s.agent), total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Refund after the deadline.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.set_time(DEADLINE + 1);
+    let before = s.balance(&s.client);
+    s.escrow.refund(&id);
+    assert_eq!(s.balance(&s.client), before + total);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Arbiter ruling, at an uneven split.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.client);
+    let before = s.balance(&s.client);
+    s.escrow.resolve(&id, &3_333);
+    let to_payee = total * 3_333 / 10_000;
+    assert_eq!(s.balance(&s.agent), to_payee);
+    assert_eq!(s.balance(&s.client), before + total - to_payee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
+
+    // Dispute-timeout settlement.
+    let s = setup();
+    let id = s.topped_up(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.dispute(&id, &s.agent);
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    let before = s.balance(&s.client);
+    s.escrow.settle_dispute_after_timeout(&id);
+    let to_payee = total * TIMEOUT_PAYEE_BPS as i128 / BPS_DENOMINATOR as i128;
+    assert_eq!(s.balance(&s.agent), to_payee);
+    assert_eq!(s.balance(&s.client), before + total - to_payee);
+    assert_eq!(s.balance(&s.escrow.address), 0);
 }
 
 // ----- Happy path ------------------------------------------------------------
@@ -1045,6 +1466,132 @@ fn review_window_bounds_are_enforced() {
     );
 }
 
+fn ttl_pair(s: &Setup, id: &BytesN<32>) -> (u32, u32) {
+    use soroban_sdk::testutils::storage::{Instance, Persistent};
+    s.env.as_contract(&s.escrow.address, || {
+        (
+            s.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Task(id.clone())),
+            s.env.storage().instance().get_ttl(),
+        )
+    })
+}
+
+#[test]
+fn ttl_last_live_ledger_and_restoration() {
+    let s = setup();
+    let id = s.fund(1);
+    let ledger = s.env.ledger();
+    let end = ledger.sequence() + TTL_EXTEND_TO;
+    let expected = s.escrow.get_task(&id);
+    let config = s.escrow.get_config();
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_EXTEND_TO));
+    for remaining in [1, 0] {
+        ledger.set_sequence_number(end - remaining);
+        assert_eq!(s.escrow.get_task(&id), expected);
+        assert!(s.escrow.is_token_allowed(&s.token.address));
+        // get_config would renew the instance.
+        s.env.as_contract(&s.escrow.address, || {
+            assert_eq!(
+                s.env.storage().instance().get(&DataKey::Config),
+                Some(StoredConfig {
+                    admin: config.admin.clone(),
+                    arbiter: config.arbiter.clone(),
+                    review_window: config.review_window,
+                })
+            );
+        });
+        assert_eq!(ttl_pair(&s, &id), (remaining, remaining));
+    }
+    ledger.set_sequence_number(end + 1);
+    assert!(s.escrow.is_token_allowed(&s.token.address));
+    assert!(!s.escrow.is_token_allowed(&s.other_token));
+    assert_eq!(s.escrow.get_task(&id), expected);
+    let restored = ledger.get().min_persistent_entry_ttl - 1;
+    assert_eq!(ttl_pair(&s, &id), (restored, restored));
+    assert_eq!(s.escrow.get_config(), config);
+    assert_eq!(ttl_pair(&s, &id), (restored, TTL_EXTEND_TO));
+}
+
+#[test]
+fn ttl_bump_renews_at_threshold_and_requires_a_task() {
+    let s = setup();
+    let id = s.disputed(1);
+    let paid = s.submitted(3);
+    s.escrow.approve(&paid);
+    let ledger = s.env.ledger();
+    assert_eq!(
+        s.escrow.try_bump(&tid(&s.env, 2)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    let threshold = ledger.sequence() + TTL_EXTEND_TO - TTL_THRESHOLD;
+    ledger.set_sequence_number(threshold - 1);
+    s.escrow.bump(&id);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_THRESHOLD + 1);
+    ledger.set_sequence_number(threshold);
+    s.env.mock_auths(&[]);
+    s.escrow.bump(&id);
+    s.escrow.bump(&paid);
+    assert_eq!(ttl_pair(&s, &id), (TTL_EXTEND_TO, TTL_THRESHOLD));
+    s.env.as_contract(&s.escrow.address, || {
+        use soroban_sdk::testutils::storage::Persistent;
+        for key in [
+            DataKey::TaskPayout(paid.clone()),
+            DataKey::TaskFee(id.clone()),
+            DataKey::TaskVersion(id.clone()),
+            DataKey::TaskDisputedAt(id.clone()),
+            DataKey::TaskDisputeTimeout(id.clone()),
+        ] {
+            assert_eq!(s.env.storage().persistent().get_ttl(&key), TTL_EXTEND_TO);
+        }
+    });
+    ledger.set_sequence_number(threshold + TTL_THRESHOLD + 1);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO - TTL_THRESHOLD - 1);
+}
+
+#[test]
+fn ttl_maximum_deadline_review_and_dispute() {
+    let s = setup();
+    let id = tid(&s.env, 1);
+    let ledger = s.env.ledger();
+    let start = ledger.sequence();
+    let advance = |days| {
+        ledger.set_sequence_number(start + days * DAY_IN_LEDGERS);
+        ledger.set_timestamp(START + u64::from(days) * DAY);
+    };
+    s.escrow.set_review_window(&MAX_REVIEW_WINDOW_SECS);
+    s.escrow.set_dispute_timeout(&MAX_DISPUTE_TIMEOUT_SECS);
+    s.escrow.fund(
+        &id,
+        &s.client,
+        &s.token.address,
+        &AMOUNT,
+        &(START + MAX_DEADLINE_SECS),
+    );
+    s.escrow.assign(&id, &s.agent);
+    advance(90);
+    s.escrow.submit(&id, &evidence(&s.env));
+    assert_eq!(ttl_pair(&s, &id).0, TTL_EXTEND_TO);
+    advance(120);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Submitted);
+    s.escrow.dispute(&id, &s.agent);
+    s.escrow.bump(&id);
+    s.escrow.get_config();
+    advance(210);
+    assert_eq!(ttl_pair(&s, &id).0, 0);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Disputed);
+    assert_eq!(
+        s.escrow.get_task_dispute_timeout(&id),
+        MAX_DISPUTE_TIMEOUT_SECS
+    );
+    s.escrow.resolve(&id, &5000);
+    assert_eq!(s.escrow.get_task(&id).state, TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), AMOUNT / 2);
+}
+
 #[test]
 fn bump_extends_existing_tasks_only() {
     let s = setup();
@@ -1322,6 +1869,213 @@ fn dispute_without_a_recorded_time_stays_with_the_arbiter() {
     assert_eq!(s.state(&id), TaskState::Resolved);
 }
 
+// ----- Admin pause -------------------------------------------------------------
+
+impl Setup {
+    /// Asserts the last invocation published exactly one escrow event: the
+    /// admin event `name` (no task id) carrying the admin's address.
+    fn assert_admin_event(&self, name: &str) {
+        let data: Map<Symbol, Val> = Map::from_array(
+            &self.env,
+            [(
+                Symbol::new(&self.env, "admin"),
+                self.admin.clone().into_val(&self.env),
+            )],
+        );
+        assert_eq!(
+            self.env
+                .events()
+                .all()
+                .filter_by_contract(&self.escrow.address),
+            vec![
+                &self.env,
+                (
+                    self.escrow.address.clone(),
+                    vec![&self.env, Symbol::new(&self.env, name).into_val(&self.env)],
+                    data.into_val(&self.env),
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn pause_and_unpause_require_the_admin_and_emit_events() {
+    let s = setup();
+    for signer in [&s.client, &s.agent, &s.arbiter, &s.stranger] {
+        s.only_signer(signer, "pause", ().into_val(&s.env));
+        assert!(s.escrow.try_pause().is_err());
+    }
+    s.env.mock_all_auths();
+    assert!(!s.escrow.get_config().paused);
+
+    s.escrow.pause();
+    s.assert_signed_by(&s.admin, "pause");
+    s.assert_admin_event("contract_paused");
+    assert!(s.escrow.get_config().paused);
+
+    for signer in [&s.client, &s.agent, &s.arbiter, &s.stranger] {
+        s.only_signer(signer, "unpause", ().into_val(&s.env));
+        assert!(s.escrow.try_unpause().is_err());
+    }
+    s.env.mock_all_auths();
+    assert!(s.escrow.get_config().paused);
+
+    s.escrow.unpause();
+    s.assert_signed_by(&s.admin, "unpause");
+    s.assert_admin_event("contract_unpaused");
+    assert!(!s.escrow.get_config().paused);
+}
+
+#[test]
+fn get_config_reports_the_paused_flag_and_keeps_the_rest() {
+    let s = setup();
+    let expected = Config {
+        admin: s.admin.clone(),
+        arbiter: s.arbiter.clone(),
+        review_window: REVIEW,
+        paused: false,
+    };
+    assert_eq!(s.escrow.get_config(), expected);
+    s.escrow.pause();
+    // Pausing twice is harmless.
+    s.escrow.pause();
+    assert_eq!(
+        s.escrow.get_config(),
+        Config {
+            paused: true,
+            ..expected.clone()
+        }
+    );
+    s.escrow.unpause();
+    assert_eq!(s.escrow.get_config(), expected);
+}
+
+#[test]
+fn pause_blocks_fund_top_up_assign_and_submit() {
+    let s = setup();
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    s.escrow.pause();
+    let held = s.balance(&s.escrow.address);
+    let client_before = s.balance(&s.client);
+
+    assert_eq!(
+        s.escrow.try_fund(
+            &tid(&s.env, 3),
+            &s.client,
+            &s.token.address,
+            &AMOUNT,
+            &DEADLINE
+        ),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_top_up(&funded, &TOP_UP),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_assign(&funded, &s.agent),
+        Err(Ok(Error::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_submit(&assigned, &evidence(&s.env)),
+        Err(Ok(Error::Paused))
+    );
+
+    assert_eq!(
+        s.escrow.try_get_task(&tid(&s.env, 3)),
+        Err(Ok(Error::TaskNotFound))
+    );
+    assert_eq!(s.state(&funded), TaskState::Funded);
+    assert_eq!(s.state(&assigned), TaskState::Assigned);
+    assert_eq!(s.balance(&s.escrow.address), held);
+    assert_eq!(s.balance(&s.client), client_before);
+}
+
+#[test]
+fn pause_still_checks_the_signer_first() {
+    let s = setup();
+    let funded = s.fund(1);
+    s.escrow.pause();
+    s.only_signer(
+        &s.stranger,
+        "assign",
+        (funded.clone(), s.agent.clone()).into_val(&s.env),
+    );
+    // A wrong signer fails on authorization, not with Paused.
+    assert!(matches!(
+        s.escrow.try_assign(&funded, &s.agent),
+        Err(Err(_))
+    ));
+}
+
+#[test]
+fn pause_never_traps_funds() {
+    let s = setup();
+    let to_refund = s.fund(1);
+    let to_refund_late = s.assigned(2);
+    let to_approve = s.submitted(3);
+    let to_claim = s.submitted(4);
+    let to_reject = s.submitted(5);
+    let to_abandon = s.assigned(6);
+    let to_resolve = s.assigned(7);
+    let to_settle = s.submitted(8);
+    s.escrow.pause();
+
+    // At once: refund, approve, reject, abandon, dispute and resolve.
+    let client_before = s.balance(&s.client);
+    s.escrow.refund(&to_refund);
+    assert_eq!(s.balance(&s.client), client_before + AMOUNT);
+
+    s.escrow.approve(&to_approve);
+    assert_eq!(s.state(&to_approve), TaskState::Released);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
+
+    s.escrow.reject(&to_reject);
+    assert_eq!(s.state(&to_reject), TaskState::Assigned);
+
+    s.escrow.abandon(&to_abandon);
+    assert_eq!(s.state(&to_abandon), TaskState::Funded);
+
+    s.escrow.dispute(&to_resolve, &s.client);
+    s.escrow.resolve(&to_resolve, &BPS_DENOMINATOR);
+    assert_eq!(s.state(&to_resolve), TaskState::Resolved);
+    assert_eq!(s.balance(&s.agent), 2 * AMOUNT);
+
+    s.escrow.dispute(&to_settle, &s.agent);
+    assert_eq!(s.state(&to_settle), TaskState::Disputed);
+
+    // After the review window: claim.
+    s.set_time(START + REVIEW);
+    s.escrow.claim(&to_claim);
+    assert_eq!(s.balance(&s.agent), 3 * AMOUNT);
+
+    // After the deadline: refund an assigned task, and the abandoned one.
+    s.set_time(DEADLINE + 1);
+    let client_before = s.balance(&s.client);
+    s.escrow.refund(&to_refund_late);
+    s.escrow.refund(&to_abandon);
+    assert_eq!(s.balance(&s.client), client_before + 2 * AMOUNT);
+
+    // After the dispute timeout: anyone settles 50/50.
+    s.set_time(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    s.escrow.settle_dispute_after_timeout(&to_settle);
+    assert_eq!(s.state(&to_settle), TaskState::Resolved);
+
+    // Housekeeping and admin setters still work too.
+    s.escrow.bump(&to_reject);
+    s.escrow.set_review_window(&(2 * REVIEW));
+    s.escrow.set_arbiter(&s.stranger);
+    s.escrow.set_token_allowed(&s.other_token, &true);
+    s.escrow.set_dispute_timeout(&DAY);
+
+    // Only the rejected task, still assigned and paused, holds funds.
+    assert!(s.escrow.get_config().paused);
+    assert_eq!(s.balance(&s.escrow.address), AMOUNT);
+    s.escrow.refund(&to_reject);
+}
+
 // ----- Protocol fees & treasury ----------------------------------------------
 
 /// Minimal token contract used to verify atomic rollback when a transfer to a
@@ -1571,6 +2325,18 @@ fn refund_unassigned_and_after_deadline_apply_fee() {
     assert_eq!(s.balance(&s.client), client_before - expected_fee);
     assert_eq!(s.balance(&treasury), expected_fee * 2);
     assert_eq!(s.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn unpause_resumes_new_work() {
+    let s = setup();
+    s.escrow.pause();
+    s.escrow.unpause();
+    let id = s.fund(1);
+    s.escrow.assign(&id, &s.agent);
+    s.escrow.submit(&id, &evidence(&s.env));
+    s.escrow.approve(&id);
+    assert_eq!(s.balance(&s.agent), AMOUNT);
 }
 
 #[test]
@@ -2304,7 +3070,99 @@ fn admin_handoff_preserves_funded_terms() {
     );
     c.set_arbiter(&s.agent);
     assert_eq!(c.get_config().arbiter, s.agent);
+    s.only_signer(&s.admin, "pause", vec![&s.env]);
+    assert!(c.try_pause().is_err());
+    s.only_signer(&s.stranger, "pause", vec![&s.env]);
+    c.pause();
     let task = c.get_task(&id);
     assert_eq!(task.arbiter, s.arbiter);
     assert_eq!(task.review_window, REVIEW);
+}
+
+#[test]
+fn every_protected_call_rejects_each_wrong_role() {
+    let s = setup();
+    let e = &s.env;
+    let c = &s.escrow;
+    // After fixture creation each call supplies one exact
+    // invocation authorization through `only_signer`.
+    let funded = s.fund(1);
+    let assigned = s.assigned(2);
+    let submitted = s.submitted(3);
+    let disputed = s.disputed(4);
+    let fresh = tid(e, 5);
+    let proof = evidence(e);
+    let batch = vec![e, funded.clone()];
+    let token = &s.token.address;
+
+    e.mock_auths(&[]);
+    // Result-returning methods distinguish contract errors from host failures.
+    // Void setters expose host errors directly through the SDK.
+    // A contract error (e.g. InvalidState)
+    // must never count as a failed signature check.
+    macro_rules! deny {
+        ($required:expr, $name:literal, $method:ident, $($arg:expr),+) => {{
+            for signer in [&s.client,&s.agent,&s.arbiter,&s.admin,&s.stranger] {
+                if signer != $required {
+                    s.only_signer(signer, $name, ($((*$arg).clone(),)+).into_val(e));
+                    let result = c.$method($($arg),+);
+                    assert!(result.is_err(), "{}", $name);
+                    if !matches!($name, "set_arbiter" | "set_token_allowed") {
+                        assert!(matches!(result, Err(Err(_))), "{}: {:?}", $name, result);
+                    }
+                }
+            }
+        }};
+    }
+    deny!(&s.admin, "set_arbiter", try_set_arbiter, &s.stranger);
+    deny!(&s.admin, "set_treasury", try_set_treasury, &s.stranger);
+    deny!(&s.admin, "set_fee_bps", try_set_fee_bps, &0u32);
+    deny!(&s.admin, "set_review_window", try_set_review_window, &DAY);
+    deny!(
+        &s.admin,
+        "set_dispute_timeout",
+        try_set_dispute_timeout,
+        &DAY
+    );
+    deny!(
+        &s.admin,
+        "set_token_allowed",
+        try_set_token_allowed,
+        token,
+        &false
+    );
+    deny!(&s.admin, "migrate_tasks", try_migrate_tasks, &batch);
+    deny!(&s.client, "fund", try_fund, &fresh, &s.client, token, &AMOUNT, &DEADLINE);
+    deny!(
+        &s.client,
+        "extend_deadline",
+        try_extend_deadline,
+        &funded,
+        &(DEADLINE + 1)
+    );
+    deny!(&s.client, "assign", try_assign, &funded, &s.agent);
+    deny!(&s.client, "refund", try_refund, &funded);
+    deny!(&s.agent, "submit", try_submit, &assigned, &proof);
+    deny!(&s.agent, "abandon", try_abandon, &assigned);
+    deny!(&s.client, "approve", try_approve, &submitted);
+    deny!(&s.client, "reject", try_reject, &submitted);
+    deny!(&s.arbiter, "resolve", try_resolve, &disputed, &5000u32);
+    for party in [&s.client, &s.agent] {
+        deny!(party, "dispute", try_dispute, &assigned, party);
+    }
+    for outsider in [&s.admin, &s.arbiter, &s.stranger] {
+        s.only_signer(
+            outsider,
+            "dispute",
+            (assigned.clone(), outsider.clone()).into_val(e),
+        );
+        assert_eq!(c.try_dispute(&assigned, outsider), Err(Ok(Error::NotParty)));
+    }
+    e.ledger().set_timestamp(START + REVIEW);
+    deny!(&s.agent, "claim", try_claim, &submitted);
+    e.mock_auths(&[]);
+    c.bump(&assigned);
+    e.ledger()
+        .set_timestamp(START + DEFAULT_DISPUTE_TIMEOUT_SECS);
+    c.settle_dispute_after_timeout(&disputed);
 }
