@@ -17,6 +17,11 @@ import {
   MAX_JS_TESTS,
 } from "./js-function.ts";
 import { TASK_STATUSES } from "./lifecycle.ts";
+import {
+  REGEX_EXTRACT,
+  regexExtractOutputSchema,
+  regexExtractSpecSchema,
+} from "./regex-extract.ts";
 import { MAX_TEMPLATE_VARIABLES, taskTemplateVariableNames } from "./task-templates.ts";
 
 export const stellarAddress = z
@@ -31,6 +36,21 @@ export const decimalAmount = z
   .regex(/^\d+(\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
   .refine((s) => /[1-9]/.test(s), "amount must be greater than zero");
 
+export const capAmount = z
+  .string()
+  .regex(/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
+  .refine(
+    (value) => (value.split(".")[0] ?? "").length <= 32,
+    "amount exceeds the supported range",
+  );
+
+export const spendingCapPeriod = z.enum(["daily", "weekly", "total"]);
+export const spendingCapRequest = z.object({
+  asset: z.string().min(1).max(12),
+  period: spendingCapPeriod,
+  amount: capAmount,
+});
+
 // ----- Auth -------------------------------------------------------------------
 
 export const challengeRequest = z.object({ address: stellarAddress });
@@ -38,7 +58,7 @@ export const tokenRequest = z.object({ transaction: z.string().min(1).max(10_000
 
 // ----- Agents -----------------------------------------------------------------
 
-export const TASK_TYPES = ["csv-aggregate", "js-function"] as const;
+export const TASK_TYPES = ["csv-aggregate", "js-function", "regex-extract"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 
 export const capabilitySchema = z.discriminatedUnion("taskType", [
@@ -47,12 +67,14 @@ export const capabilitySchema = z.discriminatedUnion("taskType", [
     maxRows: z.number().int().positive().max(10_000).optional(),
   }),
   z.object({ taskType: z.literal("js-function") }),
+  z.object({ taskType: z.literal("regex-extract") }),
 ]);
 
 /** A task's input, by task type. */
 export const taskSpecSchema = z.discriminatedUnion("type", [
   csvAggregateSpecSchema,
   jsFunctionSpecSchema,
+  regexExtractSpecSchema,
 ]);
 export type TaskSpec = z.infer<typeof taskSpecSchema>;
 
@@ -66,6 +88,7 @@ const csvAggregateSubmissionOutput = csvAggregateOutputSchema.extend({
 export const OUTPUT_SCHEMAS = {
   "csv-aggregate": csvAggregateSubmissionOutput,
   "js-function": jsFunctionOutputSchema,
+  "regex-extract": regexExtractOutputSchema,
 } as const;
 
 export const registerAgentRequest = z.object({
@@ -138,6 +161,27 @@ export const createTaskRequest = createTaskFields.refine(
 );
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
 
+export const taskBasicsSchema = createTaskFields.pick({
+  title: true,
+  description: true,
+  acceptanceCriteria: true,
+});
+export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
+/** Visibility, invitations and team have their own routes. */
+export const updateTaskRequest = createTaskFields
+  .omit({ constraints: true, isPrivate: true, invitedAddresses: true, teamId: true })
+  .partial()
+  .extend({
+    // Without the creation default, which would reset the limit on unrelated edits.
+    constraints: z.object({ maxDurationSeconds: z.number().int().min(1).max(600) }).optional(),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .refine(
+    (request) => Object.keys(request).some((key) => key !== "updatedAt"),
+    "at least one task field must be updated",
+  );
+export type UpdateTaskRequest = z.infer<typeof updateTaskRequest>;
+
 const templateColumnName = z.string().min(1).max(64);
 const templateSpecSchema = z.discriminatedUnion("type", [
   z.object({
@@ -172,6 +216,13 @@ const templateSpecSchema = z.discriminatedUnion("type", [
     .refine((spec) => new TextEncoder().encode(canonicalJson(spec)).length <= MAX_JS_SPEC_BYTES, {
       message: `specification must be at most ${MAX_JS_SPEC_BYTES / 1024} KiB`,
     }),
+  z.object({
+    type: z.literal(REGEX_EXTRACT),
+    version: z.literal(1),
+    text: z.string().min(1),
+    pattern: z.string().min(1),
+    flags: z.string().optional().default(""),
+  }),
 ]);
 
 const templateRewardAmount = z
@@ -282,6 +333,12 @@ const sortFilter = z
 
 export const taskListQuery = z
   .object({
+    q: z
+      .string()
+      .max(200)
+      .transform((value) => value.trim() || undefined)
+      .optional(),
+    offset: z.coerce.number().int().min(0).max(10_000).default(0),
     sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),
@@ -290,6 +347,8 @@ export const taskListQuery = z
     maxReward: decimalAmount.optional(),
     mine: z.enum(["client", "agent"]).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    /** Asks for `{items, nextCursor}`; empty for the first page. */
+    cursor: z.string().max(2000).optional(),
   })
   .refine(
     (q) => !q.minReward || !q.maxReward || scaledDecimal(q.minReward) <= scaledDecimal(q.maxReward),
@@ -304,6 +363,19 @@ export const arbiterDecisionsQuery = z.object({
   arbiter: stellarAddress.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+const historyCursor = z.string().min(1).max(2000).optional();
+export const historyQuery = z.object({
+  /** Page size of every sub-list; without it (or a cursor) the lists are complete. */
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+  eventsCursor: historyCursor,
+  chainOpsCursor: historyCursor,
+  submissionsCursor: historyCursor,
+  reviewsCursor: historyCursor,
+  disputesCursor: historyCursor,
+  agentRunsCursor: historyCursor,
+});
+export type HistoryQuery = z.infer<typeof historyQuery>;
 
 export const applyRequest = z.object({ message: z.string().trim().max(1000).default("") });
 
@@ -397,6 +469,7 @@ export const CHAIN_ACTIONS = [
   "refund",
   "dispute",
   "resolve",
+  "extend_deadline",
 ] as const;
 
 export const prepareChainOpRequest = z.discriminatedUnion("action", [
@@ -418,6 +491,7 @@ export const prepareChainOpRequest = z.discriminatedUnion("action", [
     payeeBps: z.number().int().min(0).max(10_000),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({ action: z.literal("extend_deadline"), newDeadline: z.string().datetime() }),
 ]);
 export type PrepareChainOpRequest = z.infer<typeof prepareChainOpRequest>;
 

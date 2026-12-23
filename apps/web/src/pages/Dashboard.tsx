@@ -12,6 +12,7 @@ import {
   listTeams,
   listTeamTasks,
   removeTeamMember,
+  type SpendingCapEntry,
   type Task,
   type TeamAgent,
   type TeamDetail,
@@ -30,6 +31,7 @@ import {
   useAsync,
 } from "../components/ui.tsx";
 import { useSession } from "../session.tsx";
+import { draftEditorPath } from "./CreateTask.tsx";
 
 export function TeamSwitcher({
   teams,
@@ -240,6 +242,14 @@ export function TeamMembersPanel({
   );
 }
 
+export function validSpendingCapInput(value: string) {
+  return /^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/.test(value);
+}
+
+export function spendingCapUsageLabel(entry: SpendingCapEntry) {
+  return `Used: ${entry.usage} · Remaining: ${entry.remaining ?? "uncapped"}`;
+}
+
 export function Dashboard() {
   const { me, refreshMe } = useSession();
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
@@ -418,12 +428,17 @@ export function Dashboard() {
         {tasks.data?.map((t) => (
           <li key={t.id}>
             <Link to={`/tasks/${t.id}`}>{t.title}</Link>
+            {t.status === "draft" && !selectedTeamId && (
+              <Link to={draftEditorPath(t.id)}>Edit draft</Link>
+            )}
             <span>
               {t.reward.amount} {t.reward.asset} <StatusBadge status={t.status} />
             </span>
           </li>
         ))}
       </ul>
+
+      {!selectedTeamId && <SpendingCaps />}
 
       <h2>{selectedTeamId ? "Team agents" : "Your agents"}</h2>
       {selectedTeamId && teamAgents.loading && <Loading what="Loading team agents" />}
@@ -455,6 +470,93 @@ export function Dashboard() {
           }}
         />
       )}
+    </section>
+  );
+}
+
+function SpendingCaps() {
+  const caps = useAsync(() => api<SpendingCapEntry[]>("GET", "/spending-caps"), []);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const save = async (entry: SpendingCapEntry) => {
+    const key = `${entry.asset}:${entry.period}`;
+    const amount = values[key] ?? entry.cap ?? "";
+    if (!amount) {
+      if (entry.cap !== null) await remove(entry);
+      return;
+    }
+    if (!validSpendingCapInput(amount)) {
+      setError("Enter a non-negative decimal amount with at most seven decimal places.");
+      return;
+    }
+    setError(null);
+    try {
+      await api("PUT", "/spending-caps", { asset: entry.asset, period: entry.period, amount });
+      await caps.reload();
+      setValues((current) => ({ ...current, [key]: amount }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  const remove = async (entry: SpendingCapEntry) => {
+    setError(null);
+    try {
+      await api("DELETE", `/spending-caps/${encodeURIComponent(entry.asset)}/${entry.period}`);
+      await caps.reload();
+      setValues((current) => ({ ...current, [`${entry.asset}:${entry.period}`]: "" }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <section>
+      <h2>Reward spending caps</h2>
+      <p className="muted">
+        Caps cover task rewards, not network fees. The AgentFlow API enforces them before preparing
+        a funding transaction; the escrow contract does not enforce client spending caps.
+      </p>
+      {caps.loading && <Loading what="Loading spending caps" />}
+      {caps.error && <ErrorBox message={caps.error} />}
+      {error && <ErrorBox message={error} />}
+      {caps.data?.map((entry) => {
+        const key = `${entry.asset}:${entry.period}`;
+        const value = values[key] ?? entry.cap ?? "";
+        return (
+          <form
+            className="row panel"
+            key={key}
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save(entry);
+            }}
+          >
+            <strong>
+              {entry.asset} · {entry.period}
+            </strong>
+            <span>{spendingCapUsageLabel(entry)}</span>
+            <label>
+              Cap amount
+              <input
+                inputMode="decimal"
+                aria-label={`${entry.asset} ${entry.period} cap`}
+                value={value}
+                onChange={(event) =>
+                  setValues((current) => ({ ...current, [key]: event.target.value }))
+                }
+                pattern="(?:0|[1-9]\d*)(?:\.\d{1,7})?"
+                placeholder="No cap"
+              />
+            </label>
+            <button type="submit">Save cap</button>
+            {entry.cap !== null && (
+              <button type="button" className="ghost" onClick={() => void remove(entry)}>
+                Remove
+              </button>
+            )}
+          </form>
+        );
+      })}
     </section>
   );
 }
