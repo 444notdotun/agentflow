@@ -80,7 +80,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 24 Paused`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 19 NoPendingAdmin · 20 InvalidAdmin · 24 Paused`
 
 ## Ledger lifetime and restoration
 
@@ -128,10 +128,17 @@ The constructor runs once during deployment. Views require no signature.
 
 | Entrypoint | Required signer |
 | --- | --- |
-| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `pause`, `unpause`, `migrate_tasks` | Current admin |
+| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `pause`, `unpause`, `propose_admin`, `cancel_admin_transfer`, `migrate_tasks` | Current admin |
+| `accept_admin` | Pending admin |
 | `fund` | Named client, including the nested token transfer |
 | `top_up`, `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
 | `submit`, `claim`, `abandon` | Assigned payee |
 | `dispute` | The named caller, who must be the client or assigned payee |
 | `resolve` | Arbiter recorded at funding |
 | `bump`, `settle_dispute_after_timeout` | Anyone. Settlement requires an expired dispute timeout. |
+
+## Transferring administration
+
+The current admin signs `propose_admin(address)`. The address must differ from the admin and escrow contract. A new proposal replaces the sole candidate shown by `pending_admin()`. Only the current admin can change configuration, replace the proposal or call `cancel_admin_transfer()`. Only the candidate can sign `accept_admin()`. Acceptance immediately transfers all rights. Both acceptance and cancellation clear the proposal. Without a proposal either operation returns `NoPendingAdmin`. Invalid targets return `InvalidAdmin`.
+
+The events are `admin_proposed`, `admin_cancelled` and `admin_accepted`. Existing tasks keep all funding snapshots. Arrange a handoff while the current key is available. Losing it without a usable pending candidate locks administration.

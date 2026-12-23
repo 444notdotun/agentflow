@@ -464,6 +464,9 @@ fn escrow_events_match_topics_and_payload_schema() {
         "tasks_migrated",
         "contract_paused",
         "contract_unpaused",
+        "admin_proposed",
+        "admin_cancelled",
+        "admin_accepted",
     ] {
         assert!(snapshot.contains(&std::format!("\"name\": \"{event}\"")));
     }
@@ -3007,6 +3010,73 @@ fn invalid_record_fails_batch_without_partial_migration() {
     );
     // `good` was NOT migrated because pass 1 rejected the batch.
     assert_eq!(s.escrow.get_task_version(&good), LEGACY_SCHEMA_VERSION);
+}
+
+#[test]
+fn admin_proposal_replacement_and_cancellation() {
+    let s = setup();
+    let c = &s.escrow;
+    assert_eq!(c.try_propose_admin(&s.admin), Err(Ok(Error::InvalidAdmin)));
+    assert_eq!(
+        c.try_propose_admin(&c.address),
+        Err(Ok(Error::InvalidAdmin))
+    );
+    c.propose_admin(&s.agent);
+    c.propose_admin(&s.stranger);
+    assert_eq!(c.pending_admin(), Some(s.stranger.clone()));
+    s.only_signer(&s.agent, "accept_admin", vec![&s.env]);
+    assert!(c.try_accept_admin().is_err());
+    s.only_signer(&s.stranger, "cancel_admin_transfer", vec![&s.env]);
+    assert!(c.try_cancel_admin_transfer().is_err());
+    s.only_signer(
+        &s.stranger,
+        "propose_admin",
+        (s.client.clone(),).into_val(&s.env),
+    );
+    assert!(c.try_propose_admin(&s.client).is_err());
+    s.only_signer(&s.admin, "cancel_admin_transfer", vec![&s.env]);
+    c.cancel_admin_transfer();
+    assert_eq!(c.pending_admin(), None);
+    assert_eq!(c.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
+    s.only_signer(&s.admin, "cancel_admin_transfer", vec![&s.env]);
+    assert_eq!(
+        c.try_cancel_admin_transfer(),
+        Err(Ok(Error::NoPendingAdmin))
+    );
+}
+
+#[test]
+fn admin_handoff_preserves_funded_terms() {
+    let s = setup();
+    let id = s.fund(1);
+    let c = &s.escrow;
+    c.propose_admin(&s.stranger);
+    s.only_signer(&s.stranger, "set_review_window", (DAY,).into_val(&s.env));
+    assert!(c.try_set_review_window(&DAY).is_err());
+    s.only_signer(&s.admin, "set_review_window", (DAY,).into_val(&s.env));
+    c.set_review_window(&DAY);
+    s.only_signer(&s.stranger, "accept_admin", vec![&s.env]);
+    c.accept_admin();
+    assert_eq!(c.pending_admin(), None);
+    assert_eq!(c.try_accept_admin(), Err(Ok(Error::NoPendingAdmin)));
+    assert_eq!(c.get_config().admin, s.stranger);
+    assert_eq!(c.get_config().review_window, DAY);
+    s.only_signer(&s.admin, "set_arbiter", (s.agent.clone(),).into_val(&s.env));
+    assert!(c.try_set_arbiter(&s.agent).is_err());
+    s.only_signer(
+        &s.stranger,
+        "set_arbiter",
+        (s.agent.clone(),).into_val(&s.env),
+    );
+    c.set_arbiter(&s.agent);
+    assert_eq!(c.get_config().arbiter, s.agent);
+    s.only_signer(&s.admin, "pause", vec![&s.env]);
+    assert!(c.try_pause().is_err());
+    s.only_signer(&s.stranger, "pause", vec![&s.env]);
+    c.pause();
+    let task = c.get_task(&id);
+    assert_eq!(task.arbiter, s.arbiter);
+    assert_eq!(task.review_window, REVIEW);
 }
 
 #[test]

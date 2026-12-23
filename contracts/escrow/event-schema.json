@@ -126,6 +126,30 @@
       "payload": {
         "admin": "Address"
       }
+    },
+    {
+      "name": "admin_proposed",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address",
+        "proposed": "Address"
+      }
+    },
+    {
+      "name": "admin_cancelled",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address",
+        "proposed": "Address"
+      }
+    },
+    {
+      "name": "admin_accepted",
+      "topics": ["event_name"],
+      "payload": {
+        "previous": "Address",
+        "admin": "Address"
+      }
     }
   ]
 }
