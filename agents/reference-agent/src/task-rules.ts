@@ -71,6 +71,11 @@ export const taskRulesSchema = z.strictObject({
   defaultToolSpendingCap: toolSpendingCap.optional(),
   /** Per-task overrides keyed by AgentFlow task UUID. */
   toolSpendingCapPerTask: z.record(z.uuid(), toolSpendingCap).optional(),
+  /**
+   * Directories containing external executor plugins (paths only; never
+   * secrets or environment maps).
+   */
+  pluginDirs: z.array(z.string().min(1)).optional(),
 });
 
 export type TaskRules = z.infer<typeof taskRulesSchema>;

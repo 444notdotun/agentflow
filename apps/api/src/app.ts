@@ -22,6 +22,8 @@ import {
   reputationReviewsQuery,
   runEventRequest,
   signedTxRequest,
+  spendingCapPeriod,
+  spendingCapRequest,
   submissionRequest,
   taskListQuery,
   taskMessageRequest,
@@ -31,6 +33,7 @@ import {
   transferTeamOwnershipRequest,
   updateAgentRequest,
   updateTaskPrivacyRequest,
+  updateTaskRequest,
   updateTaskTemplateRequest,
   updateTeamMemberRoleRequest,
   updateTeamRequest,
@@ -94,6 +97,12 @@ import {
   requireAdmin,
 } from "./services/audit.ts";
 import {
+  listSpendingCaps,
+  projectSpending,
+  removeSpendingCap,
+  setSpendingCap,
+} from "./services/caps.ts";
+import {
   type ChainGateway,
   getOp,
   listOps,
@@ -131,6 +140,7 @@ import {
   startTask,
   taskHistory,
   taskView,
+  updateDraft,
   withdrawApplication,
 } from "./services/tasks.ts";
 import {
@@ -796,6 +806,25 @@ export function buildApp({ config, db, chain }: AppDeps) {
     listTasks(db, config, req.principal, parse(taskListQuery, req.query)),
   );
 
+  app.get("/spending-caps", async (req) => listSpendingCaps(db, config, user(req)));
+  app.get("/spending-caps/projection", async (req) => {
+    const query = parse(
+      z.object({ asset: z.string().min(1).max(12), amount: z.string().min(1).max(40) }),
+      req.query,
+    );
+    return projectSpending(db, config, user(req), query.asset, query.amount);
+  });
+  app.put("/spending-caps", async (req) =>
+    setSpendingCap(db, config, user(req), parse(spendingCapRequest, req.body)),
+  );
+  app.delete("/spending-caps/:asset/:period", async (req) => {
+    const params = parse(
+      z.object({ asset: z.string().min(1).max(12), period: spendingCapPeriod }),
+      req.params,
+    );
+    return removeSpendingCap(db, config, user(req), params.asset, params.period);
+  });
+
   app.post("/tasks", async (req, reply) => {
     const client = user(req);
     const task = await withSpan(req.log, "task.create", async (ctx) =>
@@ -808,6 +837,18 @@ export function buildApp({ config, db, chain }: AppDeps) {
   app.get("/tasks/:id", async (req) => {
     const task = await requireTaskView(db, config, req.principal, parse(idParams, req.params).id);
     return taskView(config, task, { includeSpec: true, viewer: req.principal });
+  });
+
+  app.patch("/tasks/:id", async (req) => {
+    const client = user(req);
+    const task = await updateDraft(
+      db,
+      config,
+      client,
+      parse(idParams, req.params).id,
+      parse(updateTaskRequest, req.body),
+    );
+    return taskView(config, task, { includeSpec: true, viewer: client });
   });
 
   app.get("/tasks/:id/history", async (req) => {

@@ -76,6 +76,7 @@ export interface Task {
   onchainId: string;
   title: string;
   description: string;
+  searchSnippet?: string;
   acceptanceCriteria: string;
   taskType: string;
   spec?: TaskSpec;
@@ -125,6 +126,28 @@ export interface AppConfig {
   arbiter: string;
   assets: { code: string; contractId: string; decimals: number }[];
   artifacts: ArtifactLimits;
+}
+
+export interface SpendingCapEntry {
+  asset: string;
+  period: "daily" | "weekly" | "total";
+  cap: string | null;
+  usage: string;
+  remaining: string | null;
+}
+
+export interface SpendingProjection {
+  asset: string;
+  amount: string;
+  allowed: boolean;
+  periods: {
+    period: SpendingCapEntry["period"];
+    cap: string | null;
+    usage: string;
+    projected: string;
+    remaining: string | null;
+    allowed: boolean;
+  }[];
 }
 
 // ----- Artifacts --------------------------------------------------------------

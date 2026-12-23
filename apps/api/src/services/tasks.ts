@@ -4,6 +4,7 @@ import {
   type CreateTaskRequest,
   type CsvAggregateSpec,
   checkAction,
+  createTaskRequest,
   type HistoryQuery,
   hashJson,
   type JsFunctionSpec,
@@ -19,6 +20,7 @@ import {
   type TaskStatus,
   type TaskType,
   type taskListQuery,
+  type UpdateTaskRequest,
 } from "@agentflow/shared";
 import { runJsFunctionTestsIsolated } from "@agentflow/shared/js-function-runner";
 import { runRegexExtractIsolated } from "@agentflow/shared/regex-extract-runner";
@@ -67,18 +69,20 @@ export interface TaskRow {
   deadline_text?: string;
   created_at: Date;
   updated_at: Date;
+  updated_at_token?: string;
 }
 
-export const TASK_SELECT = `
-  select t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
+const TASK_COLUMNS = `t.*, u.stellar_address as client_address, a.name as assigned_agent_name,
          a.operator_id as assigned_agent_operator_id,
+         to_char(t.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as updated_at_token,
          ${timeText("t.created_at")} as created_at_text,
          ${timeText("t.deadline")} as deadline_text,
          (select max(s.revision)::int from submissions s where s.task_id = t.id) as latest_revision,
-         (select count(*)::int from submissions s where s.task_id = t.id) as revision_count
-  from tasks t
+         (select count(*)::int from submissions s where s.task_id = t.id) as revision_count`;
+const TASK_FROM = `from tasks t
   join users u on u.id = t.client_id
   left join agents a on a.id = t.assigned_agent_id`;
+export const TASK_SELECT = `select ${TASK_COLUMNS} ${TASK_FROM}`;
 
 export function assetFor(config: Config, code: string) {
   const asset = config.ASSETS.find((a) => a.code === code);
@@ -137,7 +141,7 @@ export function taskView(
     revisionCount: row.revision_count ?? 0,
     escrow: { contractId: config.ESCROW_CONTRACT_ID, network: config.STELLAR_NETWORK_PASSPHRASE },
     createdAt: row.created_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
+    updatedAt: row.updated_at_token ?? row.updated_at.toISOString(),
   };
 }
 
@@ -285,6 +289,122 @@ export async function createTask(
   });
 }
 
+export async function updateDraft(
+  db: Db,
+  config: Config,
+  user: UserPrincipal,
+  taskId: string,
+  patch: UpdateTaskRequest,
+) {
+  return withTx(db, async (tx) => {
+    const task = await lockTask(tx, taskId);
+    if (task.client_id !== user.id) throw notFound("task");
+    if (task.status !== "draft") throw conflict("INVALID_STATE", "only drafts can be edited");
+    if (patch.updatedAt !== task.updated_at_token) {
+      throw conflict("DRAFT_STALE", "this draft changed since it was loaded; reload before saving");
+    }
+    const activeFunding = await tx.query(
+      `select 1 from chain_ops where task_id = $1 and action = 'fund'
+         and status in ('submitted', 'confirmed') limit 1`,
+      [task.id],
+    );
+    if (activeFunding.rowCount) {
+      throw conflict("TX_IN_FLIGHT", "a funding transaction is already submitted for this draft");
+    }
+
+    const currentAsset = assetFor(config, task.asset_code);
+    const hiddenTests = jsHiddenTestsSchema.safeParse(task.hidden_tests);
+    const merged = createTaskRequest.safeParse({
+      title: patch.title ?? task.title,
+      description: patch.description ?? task.description,
+      acceptanceCriteria: patch.acceptanceCriteria ?? task.acceptance_criteria,
+      spec: patch.spec ?? task.spec,
+      ...(patch.hiddenTests !== undefined
+        ? { hiddenTests: patch.hiddenTests }
+        : hiddenTests.success && hiddenTests.data.length
+          ? { hiddenTests: hiddenTests.data }
+          : {}),
+      reward: {
+        asset: patch.reward?.asset ?? task.asset_code,
+        amount: patch.reward?.amount ?? fromBaseUnits(BigInt(task.amount), currentAsset.decimals),
+      },
+      deadline: patch.deadline ?? task.deadline.toISOString(),
+      constraints: patch.constraints ?? { maxDurationSeconds: task.max_duration_seconds },
+    });
+    if (!merged.success) {
+      throw badRequest(
+        "invalid merged task draft",
+        merged.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      );
+    }
+    const value = merged.data;
+    const asset = assetFor(config, value.reward.asset);
+    let amount: bigint;
+    try {
+      amount = toBaseUnits(value.reward.amount, asset.decimals);
+    } catch (error) {
+      throw badRequest((error as Error).message);
+    }
+    const deadline = new Date(value.deadline);
+    if (deadline.getTime() < Date.now() + 10 * 60_000) {
+      throw badRequest("deadline must be at least 10 minutes away");
+    }
+    if (deadline.getTime() > Date.now() + 89 * 86_400_000) {
+      throw badRequest("deadline must be within 89 days");
+    }
+    if (value.spec.type === "csv-aggregate") {
+      try {
+        runCsvAggregate(value.spec);
+      } catch (error) {
+        throw badRequest(`task input is not executable: ${(error as Error).message}`);
+      }
+    }
+    if (value.spec.type === "regex-extract") {
+      const result = await runRegexExtractIsolated(value.spec, { timeoutMs: REGEX_TIMEOUT_MS });
+      if ("error" in result) throw badRequest(`task input is not executable: ${result.error}`);
+    }
+    const specSha256 = await hashJson(value.spec);
+    await tx.query(
+      `update tasks set title=$2, description=$3, acceptance_criteria=$4, task_type=$5,
+         spec=$6, hidden_tests=$7, spec_sha256=$8, asset_code=$9, asset_contract=$10,
+         amount=$11, deadline=$12, max_duration_seconds=$13,
+         updated_at=greatest(clock_timestamp(), $14::timestamptz + interval '1 microsecond')
+       where id=$1 and updated_at=$14::timestamptz`,
+      [
+        task.id,
+        value.title,
+        value.description,
+        value.acceptanceCriteria,
+        value.spec.type,
+        JSON.stringify(value.spec),
+        value.hiddenTests?.length ? JSON.stringify(value.hiddenTests) : null,
+        specSha256,
+        asset.code,
+        asset.contractId,
+        amount.toString(),
+        deadline,
+        value.constraints.maxDurationSeconds,
+        patch.updatedAt,
+      ],
+    );
+    await tx.query(
+      "update chain_ops set status='superseded', updated_at=now() where task_id=$1 and status='prepared'",
+      [task.id],
+    );
+    await recordEvent(tx, {
+      taskId: task.id,
+      actor: { type: "user", id: user.id },
+      action: "edit_draft",
+      from: "draft",
+      to: "draft",
+    });
+    return getTask(tx, task.id);
+  });
+}
+
 const TASK_ORDER: Record<
   TaskSort,
   { column: "created_at" | "amount" | "deadline"; direction: "asc" | "desc" }
@@ -314,6 +434,13 @@ export async function listTasks(
     args.push(v);
     return `$${args.length}`;
   };
+  const searchParameter = q.q ? arg(q.q) : null;
+  const searchMarkers = searchParameter
+    ? {
+        start: `AFSTART${randomBytes(16).toString("hex")}AF`,
+        stop: `AFSTOP${randomBytes(16).toString("hex")}AF`,
+      }
+    : null;
   if (q.mine === "client") {
     if (who?.kind !== "user") throw forbidden("sign in as a client to list your tasks");
     const uid = arg(who.id);
@@ -371,11 +498,32 @@ export async function listTasks(
     if (q.maxReward)
       where.push(`t.amount <= ${arg(toBaseUnits(q.maxReward, asset.decimals).toString())}`);
   }
+  if (searchParameter) {
+    where.push(`t.search_vector @@ websearch_to_tsquery('english', ${searchParameter})`);
+  }
+  const selectSearch = searchParameter
+    ? `, ts_rank_cd(t.search_vector, websearch_to_tsquery('english', ${searchParameter})) as search_rank,
+       ts_headline(
+         'english',
+         concat_ws(' ', t.title, t.description, t.acceptance_criteria,
+           case when t.task_type = 'js-function' then t.spec ->> 'prompt' end),
+         websearch_to_tsquery('english', ${searchParameter}),
+         ${arg(
+           `StartSel=${searchMarkers?.start},StopSel=${searchMarkers?.stop},MaxFragments=1,MaxWords=24,MinWords=8`,
+         )}
+       ) as search_snippet`
+    : "";
   // The id tiebreaker keeps the order stable when the sort keys are equal.
   const sorts = q.sort ?? (["newest"] as const);
   const keys = sorts.map((sort) => TASK_ORDER[sort]);
-  const order = [...keys.map((key) => `t.${key.column} ${key.direction}`), "t.id asc"];
-  if (q.cursor) {
+  const order = searchParameter
+    ? ["search_rank desc", "t.created_at desc", "t.id asc"]
+    : [...keys.map((key) => `t.${key.column} ${key.direction}`), "t.id asc"];
+  let offset = q.offset;
+  if (q.cursor && searchParameter) {
+    // Relevance is not a column to continue from, so a search cursor holds its position.
+    offset = Number(decodeCursor(q.cursor, "search", [], "integer").id);
+  } else if (q.cursor) {
     const cursor = decodeCursor(
       q.cursor,
       sorts.join(","),
@@ -395,13 +543,30 @@ export async function listTasks(
     where.push(`(${after.map((clause) => `(${clause})`).join(" or ")})`);
   }
   const paged = q.cursor !== undefined;
-  const { rows } = await db.query<TaskRow>(
-    `${TASK_SELECT} where ${where.join(" and ")} order by ${order.join(", ")} limit ${arg(paged ? q.limit + 1 : q.limit)}`,
+  const { rows } = await db.query<TaskRow & { search_snippet?: string; search_rank?: number }>(
+    `select ${TASK_COLUMNS} ${selectSearch} ${TASK_FROM}
+     where ${where.join(" and ")} order by ${order.join(", ")}
+     limit ${arg(paged ? q.limit + 1 : q.limit)} offset ${arg(offset)}`,
     args,
   );
-  const items = rows.slice(0, q.limit).map((r) => taskView(config, r, { includeSpec: false }));
+  const items = rows.slice(0, q.limit).map((r) => ({
+    ...taskView(config, r, { includeSpec: false }),
+    ...(searchParameter
+      ? {
+          searchSnippet: safeSearchSnippet(
+            r.search_snippet ?? "",
+            searchMarkers?.start ?? "",
+            searchMarkers?.stop ?? "",
+          ),
+        }
+      : {}),
+  }));
   if (!paged) return items;
   const last = rows.length > q.limit ? rows[q.limit - 1] : undefined;
+  if (searchParameter) {
+    const id = String(offset + q.limit);
+    return { items, nextCursor: last ? encodeCursor({ sort: "search", values: [], id }) : null };
+  }
   return {
     items,
     nextCursor: last
@@ -412,6 +577,20 @@ export async function listTasks(
         })
       : null,
   };
+}
+
+function safeSearchSnippet(value: string, start: string, stop: string) {
+  const escapeHtml = (text: string) =>
+    text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  return value
+    .split(new RegExp(`(${start}|${stop})`))
+    .map((part) => (part === start ? "<mark>" : part === stop ? "</mark>" : escapeHtml(part)))
+    .join("");
 }
 
 export async function canViewTask(db: Db | Tx, task: TaskRow, who: Principal | null) {

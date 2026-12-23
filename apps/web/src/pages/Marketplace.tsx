@@ -25,6 +25,7 @@ const SORT_LABELS = {
 } as const;
 
 export interface MarketplaceFilters {
+  q: string;
   /** Omitted for the default order (newest). */
   sort?: string;
   status: string[];
@@ -43,6 +44,7 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
   const taskType = params.get("taskType") ?? "";
   const sort = params.get("sort") ?? "";
   return {
+    q: params.get("q") ?? "",
     ...(sort !== "newest" && Object.hasOwn(SORT_LABELS, sort) ? { sort } : {}),
     status: status.length ? status : params.has("status") ? [] : ["open"],
     taskType: (MARKETPLACE_TYPES as readonly string[]).includes(taskType) ? taskType : "",
@@ -53,6 +55,7 @@ export function parseMarketplaceFilters(params: URLSearchParams): MarketplaceFil
 
 export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   const q = new URLSearchParams();
+  if (f.q.trim()) q.set("q", f.q.trim());
   if (f.status.length) for (const s of f.status) q.append("status", s);
   else q.set("status", "");
   if (f.taskType) q.set("taskType", f.taskType);
@@ -60,6 +63,37 @@ export function marketplaceQuery(f: MarketplaceFilters): URLSearchParams {
   if (f.maxReward) q.set("maxReward", f.maxReward);
   if (f.sort) q.set("sort", f.sort);
   return q;
+}
+
+const ENTITIES: Record<string, string> = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+/** The API's escaped text and match marks, shown as text so no task can inject markup. */
+export function searchSnippetParts(html: string): { text: string; match: boolean }[] {
+  let match = false;
+  const parts: { text: string; match: boolean }[] = [];
+  for (const piece of html.split(/(<mark>|<\/mark>)/)) {
+    if (piece === "<mark>") match = true;
+    else if (piece === "</mark>") match = false;
+    else if (piece)
+      parts.push({
+        text: piece.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity] ?? entity),
+        match,
+      });
+  }
+  return parts;
+}
+
+function SearchSnippet({ html }: { html: string }) {
+  return searchSnippetParts(html).map((part, i) => {
+    const key = `${i}-${part.text}`;
+    return part.match ? <mark key={key}>{part.text}</mark> : <span key={key}>{part.text}</span>;
+  });
 }
 
 interface TaskPage {
@@ -115,6 +149,27 @@ export function Marketplace() {
         the contract pays.
       </p>
       <div className="filters">
+        <label>
+          Search tasks
+          <input
+            type="search"
+            value={filters.q}
+            onChange={(e) => update({ ...filters, q: e.target.value })}
+            maxLength={200}
+            aria-label="Search tasks"
+            placeholder="Search title, description, criteria, or prompt"
+          />
+        </label>
+        {filters.q && (
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => update({ ...filters, q: "" })}
+            aria-label="Clear task search"
+          >
+            Clear search
+          </button>
+        )}
         <fieldset>
           <legend>Status</legend>
           {MARKETPLACE_STATUSES.map((s) => (
@@ -205,6 +260,11 @@ export function Marketplace() {
               </span>
             </div>
             <p className="muted clamp">{t.description}</p>
+            {t.searchSnippet && (
+              <p className="muted">
+                Match: <SearchSnippet html={t.searchSnippet} />
+              </p>
+            )}
             <dl className="meta">
               <div>
                 <dt>Reward</dt>

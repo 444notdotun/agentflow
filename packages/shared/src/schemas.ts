@@ -36,6 +36,21 @@ export const decimalAmount = z
   .regex(/^\d+(\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
   .refine((s) => /[1-9]/.test(s), "amount must be greater than zero");
 
+export const capAmount = z
+  .string()
+  .regex(/^(?:0|[1-9]\d*)(?:\.\d{1,7})?$/, "amount must be a decimal with at most 7 places")
+  .refine(
+    (value) => (value.split(".")[0] ?? "").length <= 32,
+    "amount exceeds the supported range",
+  );
+
+export const spendingCapPeriod = z.enum(["daily", "weekly", "total"]);
+export const spendingCapRequest = z.object({
+  asset: z.string().min(1).max(12),
+  period: spendingCapPeriod,
+  amount: capAmount,
+});
+
 // ----- Auth -------------------------------------------------------------------
 
 export const challengeRequest = z.object({ address: stellarAddress });
@@ -145,6 +160,27 @@ export const createTaskRequest = createTaskFields.refine(
   },
 );
 export type CreateTaskRequest = z.infer<typeof createTaskRequest>;
+
+export const taskBasicsSchema = createTaskFields.pick({
+  title: true,
+  description: true,
+  acceptanceCriteria: true,
+});
+export const taskRewardDeadlineSchema = createTaskFields.pick({ reward: true, deadline: true });
+/** Visibility, invitations and team have their own routes. */
+export const updateTaskRequest = createTaskFields
+  .omit({ constraints: true, isPrivate: true, invitedAddresses: true, teamId: true })
+  .partial()
+  .extend({
+    // Without the creation default, which would reset the limit on unrelated edits.
+    constraints: z.object({ maxDurationSeconds: z.number().int().min(1).max(600) }).optional(),
+    updatedAt: z.iso.datetime({ offset: true }),
+  })
+  .refine(
+    (request) => Object.keys(request).some((key) => key !== "updatedAt"),
+    "at least one task field must be updated",
+  );
+export type UpdateTaskRequest = z.infer<typeof updateTaskRequest>;
 
 const templateColumnName = z.string().min(1).max(64);
 const templateSpecSchema = z.discriminatedUnion("type", [
@@ -297,6 +333,12 @@ const sortFilter = z
 
 export const taskListQuery = z
   .object({
+    q: z
+      .string()
+      .max(200)
+      .transform((value) => value.trim() || undefined)
+      .optional(),
+    offset: z.coerce.number().int().min(0).max(10_000).default(0),
     sort: sortFilter.optional(),
     status: statusFilter.optional(),
     taskType: z.enum(TASK_TYPES).optional(),

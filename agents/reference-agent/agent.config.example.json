@@ -7,5 +7,6 @@
     "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     "amount": "0.05"
   },
-  "toolSpendingCapPerTask": {}
+  "toolSpendingCapPerTask": {},
+  "pluginDirs": []
 }

@@ -370,7 +370,13 @@ export class ReferenceAgent {
       }
     } finally {
       signal?.removeEventListener("abort", stop);
+      await this.shutdown();
     }
+  }
+
+  /** Stops all executors (including any running external plugin processes). */
+  async shutdown() {
+    await Promise.all(Object.values(this.executors).map((executor) => executor.shutdown?.()));
   }
 
   // ----- Discovery -----------------------------------------------------------

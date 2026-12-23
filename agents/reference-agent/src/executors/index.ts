@@ -59,6 +59,8 @@ export interface TaskExecutor {
   ): Promise<ExecutionResult>;
   /** One line about a result, for the task's run log. */
   summarize(output: unknown): string;
+  /** Optional cleanup hook invoked when the agent shuts down. */
+  shutdown?(): Promise<void>;
 }
 
 const ENTRY = fileURLToPath(new URL("./csv-aggregate-entry.ts", import.meta.url));
@@ -121,6 +123,8 @@ export interface CreateExecutorsOptions {
    * Unlisted executors keep the default process sandbox.
    */
   sandbox?: Record<string, SandboxMode | ExecutorSandboxOptions>;
+  /** Executors loaded from configured plugin directories. */
+  plugins?: readonly TaskExecutor[];
 }
 
 function normalizeSandbox(value?: SandboxMode | ExecutorSandboxOptions): ExecutorSandboxOptions {
@@ -172,7 +176,8 @@ export const regexExtractExecutor: TaskExecutor = {
 /**
  * The executors an agent runs. With a `writer` (an AI model) the agent can
  * also take js-function tasks. Container isolation is optional per executor;
- * the process sandbox stays the default.
+ * the process sandbox stays the default. External plugin executors (loaded
+ * from configured plugin directories) can be passed via `plugins`.
  */
 export function createExecutors(opts: CreateExecutorsOptions = {}): Record<string, TaskExecutor> {
   const csvSandbox = normalizeSandbox(opts.sandbox?.["csv-aggregate"]);
@@ -189,6 +194,14 @@ export function createExecutors(opts: CreateExecutorsOptions = {}): Record<strin
       sandbox: normalizeSandbox(opts.sandbox?.["js-function"]),
     });
     executors[js.taskType] = js;
+  }
+  for (const plugin of opts.plugins ?? []) {
+    if (Object.hasOwn(executors, plugin.taskType)) {
+      throw new Error(
+        `duplicate executor for taskType "${plugin.taskType}" (${plugin.id} conflicts with ${executors[plugin.taskType]?.id})`,
+      );
+    }
+    executors[plugin.taskType] = plugin;
   }
   return executors;
 }

@@ -32,6 +32,7 @@ import {
   postTaskMessage,
   replyTaskReview,
   revokeTaskInvitation,
+  type SpendingProjection,
   saveDisputeCase,
   type Task,
   type TaskInvitation,
@@ -127,6 +128,15 @@ interface Application {
   payout_address: string;
   message: string;
   status: string;
+}
+
+export function fundingActionDisabled(
+  busy: boolean,
+  loading: boolean,
+  error: string | null,
+  projection: SpendingProjection | null,
+) {
+  return busy || loading || error !== null || projection?.allowed === false || projection === null;
 }
 
 export function TaskDetail() {
@@ -437,6 +447,16 @@ function Actions({
         : Promise.resolve([]),
     [task.id, task.status, role],
   );
+  const fundingProjection = useAsync(
+    () =>
+      role === "client" && task.status === "draft"
+        ? api<SpendingProjection>(
+            "GET",
+            `/spending-caps/projection?asset=${encodeURIComponent(task.reward.asset)}&amount=${encodeURIComponent(task.reward.amount)}`,
+          )
+        : Promise.resolve(null),
+    [task.id, task.status, role, task.reward.asset, task.reward.amount],
+  );
   const pastDeadline = Date.now() > new Date(task.deadline).getTime();
   const s = task.status;
   /** Validates the reason/ruling is present before running fn; otherwise focuses the field. */
@@ -471,19 +491,44 @@ function Actions({
         )}
 
       {role === "client" && s === "draft" && (
-        <div className="btns">
-          <button type="button" onClick={() => op.run({ action: "fund" })} disabled={op.busy}>
-            Fund escrow ({task.reward.amount} {task.reward.asset})
-          </button>
-          <button
-            type="button"
-            className="ghost"
-            onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
-            disabled={op.busy}
-          >
-            Cancel draft
-          </button>
-        </div>
+        <>
+          {fundingProjection.loading && <Loading what="Checking spending caps" />}
+          {fundingProjection.error && <ErrorBox message={fundingProjection.error} />}
+          {fundingProjection.data && (
+            <ul className="list">
+              {fundingProjection.data.periods.map((period) => (
+                <li key={period.period}>
+                  {period.period}: projected {period.projected}
+                  {period.cap === null
+                    ? " (no cap)"
+                    : ` of ${period.cap}; ${period.allowed ? "within cap" : "over cap"}`}
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="btns">
+            <button
+              type="button"
+              onClick={() => op.run({ action: "fund" })}
+              disabled={fundingActionDisabled(
+                op.busy,
+                fundingProjection.loading,
+                fundingProjection.error,
+                fundingProjection.data,
+              )}
+            >
+              Fund escrow ({task.reward.amount} {task.reward.asset})
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => api("POST", `/tasks/${task.id}/cancel`).then(reload)}
+              disabled={op.busy}
+            >
+              Cancel draft
+            </button>
+          </div>
+        </>
       )}
 
       {role === "client" && s === "open" && (
