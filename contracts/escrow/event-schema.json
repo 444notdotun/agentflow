@@ -112,6 +112,20 @@
         "skipped": "u32",
         "to_version": "u32"
       }
+    },
+    {
+      "name": "contract_paused",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address"
+      }
+    },
+    {
+      "name": "contract_unpaused",
+      "topics": ["event_name"],
+      "payload": {
+        "admin": "Address"
+      }
     }
   ]
 }

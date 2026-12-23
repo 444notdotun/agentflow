@@ -51,7 +51,8 @@ stateDiagram-v2
 | `resolve(task_id, payee_bps)` | task's arbiter | Splits funds: `amount × bps / 10000` to payee, exact remainder to client; fee computed per side and sent separately to treasury |
 | `settle_dispute_after_timeout(task_id)` | anyone (no signature) | Once the task's dispute timeout has passed since `dispute`, splits funds 50/50 with the same rounding and fee rules as `resolve` |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_treasury`, `set_fee_bps`, `set_token_allowed`, `migrate_tasks` | admin | Settings affect **future** tasks only; `migrate_tasks` upgrades a bounded batch (≤ 50) of legacy task records to the current schema version |
-| `get_task`, `get_config`, `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
+| `pause()`, `unpause()` | admin | Stop or resume new work: while paused, `fund`, `top_up`, `assign` and `submit` fail with `Paused`; every other call keeps working (see below) |
+| `get_task`, `get_config` (includes `paused`), `is_token_allowed`, `get_dispute_timeout`, `get_task_dispute_timeout`, `get_disputed_at`, `get_fee_bps`, `get_treasury`, `get_task_fee`, `get_task_payout`, `get_schema_version`, `get_task_version`, `bump` | anyone | Views; `bump` extends a task's storage TTL (including version, fee snapshot, and payout record) |
 
 Limits: deadline within 90 days of funding; extensions must stay within 90 days of now; review window between 60 seconds and 30 days; dispute timeout between 1 and 90 days (in seconds), defaulting to 30 days when the admin has never set it; protocol fee between 0 and 500 basis points (0% to 5%), defaulting to 0 (disabled). A treasury address must be set before enabling a non-zero fee, and the escrow contract's own address cannot be set as the treasury.
 
@@ -70,6 +71,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%). The timeout settlement uses the same rule at 5000 bps, so an odd amount gives the extra stroop to the client and a 1-stroop escrow pays the payee nothing.
 - **Protocol fee conservation and rounding:** when a task snapshots a non-zero fee (capped at 500 bps / 5%), the fee is computed on each gross amount leaving escrow with floor division (`floor(gross × fee_bps / 10000)`), using overflow-safe arithmetic. For split payouts (`resolve` and timeout settlement), the fee is computed independently on each side's gross share, with each party receiving its exact remainder and the combined fee sent in a separate transfer to the snapshotted treasury. Tiny amounts round down so the treasury never takes more than its share, and zero-amount transfers are never attempted. Client, payee and treasury transfers always add up to the escrow.
 - **Re-entrancy:** Soroban forbids re-entering a contract during its own execution; the contract also updates state and saves payout amounts before transferring.
+- **Pause never traps funds:** while the admin has paused the contract, only `fund`, `top_up`, `assign` and `submit` are blocked, so no new work starts. `refund`, `approve`, `claim`, `reject`, `abandon`, `dispute`, `resolve`, `settle_dispute_after_timeout`, `bump` and the admin setters all keep working, so every escrowed task can still be paid out or returned. The pause flag lives under its own storage key rather than as a stored `Config` field, so configuration stored before the pause existed keeps loading; `get_config` adds it to the configuration it reports.
 - **Frozen disputes:** while Disputed, approve, claim, refund, abandon and extend_deadline all fail.
 - **Deadline extension control:** only the client can extend a deadline, only to a later time, only within the 90-day horizon, and never once the task is terminal or disputed.
 - **Dispute timeout:** the arbiter may resolve at any point until the task is settled, including after the timeout if nobody has settled yet; from exactly `disputed_at + dispute_timeout` anyone may settle 50/50 instead. One second earlier the settlement fails with `DisputeTimeoutNotPassed`.
@@ -78,7 +80,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 
 ## Errors
 
-`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord`
+`1 TaskExists · 2 TaskNotFound · 3 InvalidAmount · 4 TokenNotAllowed · 5 InvalidDeadline · 6 InvalidState · 7 DeadlinePassed · 8 DeadlineNotPassed · 9 ReviewWindowOpen · 10 InvalidBps · 11 NotParty · 12 InvalidPayee · 13 InvalidConfig · 14 ReviewWindowClosed · 15 DisputeTimeoutNotPassed · 16 TreasuryNotSet · 17 UnsupportedSchemaVersion · 18 InvalidTaskRecord · 24 Paused`
 
 ## Ledger lifetime and restoration
 
@@ -90,7 +92,7 @@ TTL zero is the last live ledger. On the next ledger the SDK test host restores 
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `reward_increased` (the `amount` added and the new `total`), `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them.
+All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `reward_increased` (the `amount` added and the new `total`), `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them. The admin events `contract_paused` and `contract_unpaused` carry only the admin's address, with no task id.
 
 The checked-in [event schema snapshot](../../contracts/escrow/event-schema.json) records each
 event's topics and payload fields; contract tests compare emitted events against exact expected
@@ -126,7 +128,7 @@ The constructor runs once during deployment. Views require no signature.
 
 | Entrypoint | Required signer |
 | --- | --- |
-| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `migrate_tasks` | Current admin |
+| `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `pause`, `unpause`, `migrate_tasks` | Current admin |
 | `fund` | Named client, including the nested token transfer |
 | `top_up`, `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
 | `submit`, `claim`, `abandon` | Assigned payee |
