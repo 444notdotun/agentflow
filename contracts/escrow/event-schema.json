@@ -12,6 +12,14 @@
       }
     },
     {
+      "name": "reward_increased",
+      "topics": ["event_name", "task_id"],
+      "payload": {
+        "amount": "i128",
+        "total": "i128"
+      }
+    },
+    {
       "name": "assigned",
       "topics": ["event_name", "task_id"],
       "payload": {

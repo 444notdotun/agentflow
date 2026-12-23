@@ -12,6 +12,7 @@ The contract holds one client bounty per task id and releases it only through th
 stateDiagram-v2
   [*] --> Funded: fund (client)
   Funded --> Refunded: refund (client)
+  Funded --> Funded: top_up(amount) (client, before deadline)
   Funded --> Assigned: assign(payee) (client, before deadline)
   Assigned --> Funded: abandon (payee)
   Assigned --> Submitted: submit(evidence) (payee, ≤ deadline)
@@ -37,6 +38,7 @@ stateDiagram-v2
 |---|---|---|
 | `__constructor(admin, arbiter, review_window, tokens)` | deployer (at deploy time) | Configuration; cannot be front-run |
 | `fund(task_id, client, token, amount, deadline)` | client | Transfers `amount` into escrow; `task_id` can be funded once ever |
+| `top_up(task_id, amount)` | client | Funded tasks only, before the deadline: transfers `amount` more of the task's token into escrow and raises the reward; every later payout uses the new total |
 | `assign(task_id, payee)` | client | Names the account to be paid |
 | `submit(task_id, evidence)` | payee | Records the 32-byte submission digest; starts the review window |
 | `extend_deadline(task_id, new_deadline)` | client | Moves the deadline later while Funded, Assigned or Submitted; must be after the current deadline and within 90 days of now |
@@ -62,6 +64,7 @@ Limits: deadline within 90 days of funding; extensions must stay within 90 days 
 ## Safety properties (each covered by tests)
 
 - **No double payment:** a payout moves the task to a terminal state and saves its payout record before any token transfer; any second approve/claim/refund/resolve/timeout settlement fails with `InvalidState`.
+- **Top-ups are paid out in full:** a top-up only works while the task is Funded (nobody assigned) and before its deadline, needs a positive amount, and rejects a total that would overflow. Refund, approve, claim, resolve and the timeout settlement all pay out the raised total (less any protocol fee), and the property test checks after every random call that the contract holds exactly the sum of open tasks' amounts.
 - **No replay:** a task id can only ever be funded once, even after it is refunded.
 - **No unauthorized movement:** tests sign with every wrong party for each signature-gated money-moving function and assert failure with balances unchanged. The timeout settlement is the exception by design: it needs no signature, but only ever pays the fixed 50/50 split to the task's own client and payee (and any snapshotted protocol fee to the snapshotted treasury).
 - **Exact splits:** `resolve` sends the remainder to the client, so no stroop is lost to rounding (tested with an odd amount and 33.33%). The timeout settlement uses the same rule at 5000 bps, so an odd amount gives the extra stroop to the client and a 1-stroop escrow pays the payee nothing.
@@ -87,7 +90,7 @@ TTL zero is the last live ledger. On the next ledger the SDK test host restores 
 
 ## Events
 
-All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them.
+All events have the event name as the first topic and the task id as the second (except `tasks_migrated`, which is a batch summary): `funded`, `reward_increased` (the `amount` added and the new `total`), `assigned`, `submitted`, `deadline_extended` (with the new deadline), `rejected`, `abandoned`, `released` (with net `amount`, `fee_amount`, `treasury` when set, `by_timeout`), `refunded` (with net `amount`, `fee_amount`, `treasury` when set), `disputed`, `resolved` (with net `payee_amount` and `client_amount`, `fee_amount`, `treasury` when set, `payee_bps`, and `by_timeout` — `true` with `payee_bps` 5000 for a timeout settlement, `false` for an arbiter ruling), `task_migrated` (`from_version`, `to_version`), and `tasks_migrated` (`batch_size`, `migrated`, `skipped`, `to_version`). In Soroban `#[contractevent]` encoding, `treasury` is omitted from the event data map when `None` (no fee snapshot). The API's worker indexes them.
 
 The checked-in [event schema snapshot](../../contracts/escrow/event-schema.json) records each
 event's topics and payload fields; contract tests compare emitted events against exact expected
@@ -125,7 +128,7 @@ The constructor runs once during deployment. Views require no signature.
 | --- | --- |
 | `set_arbiter`, `set_review_window`, `set_dispute_timeout`, `set_token_allowed`, `set_treasury`, `set_fee_bps`, `migrate_tasks` | Current admin |
 | `fund` | Named client, including the nested token transfer |
-| `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
+| `top_up`, `extend_deadline`, `assign`, `refund`, `approve`, `reject` | Stored client |
 | `submit`, `claim`, `abandon` | Assigned payee |
 | `dispute` | The named caller, who must be the client or assigned payee |
 | `resolve` | Arbiter recorded at funding |
